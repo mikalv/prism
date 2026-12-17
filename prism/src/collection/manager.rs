@@ -303,15 +303,10 @@ impl CollectionManager {
         if !failed_text.is_empty() {
             tracing::warn!(
                 collections = failed_text.join(", "),
-                "Server starting with {} unavailable collection(s); \
-                 they were removed from the schema set",
+                "Server starting with {} unavailable collection(s); they remain \
+                 listed (delete and re-create via API to recover)",
                 failed_text.len()
             );
-            let mut schemas = schemas.clone();
-            for name in &failed_text {
-                schemas.remove(name);
-            }
-            self.schemas.write().extend(schemas);
         }
         tracing::info!(
             "Text backends initialized in {:.1}s",
