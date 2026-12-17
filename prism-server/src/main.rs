@@ -122,6 +122,15 @@ async fn main() -> Result<()> {
     let data_path = Path::new(&args.data_dir);
     std::fs::create_dir_all(data_path)?;
 
+    // Remove tmp files orphaned by crashed atomic writes (observed 96 GB of
+    // these in production after repeated OOM-kills). Safe to do before any
+    // backend has opened the data dir; the pattern only matches files this
+    // process family generates.
+    {
+        let cleaner = prism_storage::LocalStorage::new(&config.storage.data_dir);
+        cleaner.cleanup_orphaned_tmp();
+    }
+
     // Create backends
     let text_backend = Arc::new(prism::backends::text::TextBackend::new(
         &config.storage.data_dir,

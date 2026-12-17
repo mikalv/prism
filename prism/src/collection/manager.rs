@@ -280,11 +280,38 @@ impl CollectionManager {
         let start = std::time::Instant::now();
         tracing::info!("Initializing {} collections...", total);
 
-        // Phase 1: Initialize text backends (fast, mostly Index::open)
+        // Phase 1: Initialize text backends (fast, mostly Index::open).
+        // A single corrupted collection index must not take the whole server
+        // down: that turns a local data problem into a crash-loop. Skip the
+        // affected collection (with a loud error) so the server can start and
+        // serve the healthy collections; the broken one can then be deleted
+        // and re-created via the API.
+        let mut failed_text: Vec<String> = Vec::new();
         for (name, schema) in &schemas {
             if schema.backends.text.is_some() {
-                self.text_backend.initialize(name, schema).await?;
+                if let Err(e) = self.text_backend.initialize(name, schema).await {
+                    tracing::error!(
+                        collection = %name,
+                        error = %e,
+                        "Failed to initialize text backend; skipping collection \
+                         (delete and re-create it to recover)"
+                    );
+                    failed_text.push(name.clone());
+                }
             }
+        }
+        if !failed_text.is_empty() {
+            tracing::warn!(
+                collections = failed_text.join(", "),
+                "Server starting with {} unavailable collection(s); \
+                 they were removed from the schema set",
+                failed_text.len()
+            );
+            let mut schemas = schemas.clone();
+            for name in &failed_text {
+                schemas.remove(name);
+            }
+            self.schemas.write().extend(schemas);
         }
         tracing::info!(
             "Text backends initialized in {:.1}s",

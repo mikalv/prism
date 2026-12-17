@@ -48,6 +48,77 @@ impl LocalStorage {
         }
         Ok(())
     }
+
+    /// Remove orphaned temporary files left behind by crashed atomic writes.
+    ///
+    /// `write()`/`write_sync()` use a write-then-rename pattern: data is first
+    /// written to `<name>.tmp.<uuid>` next to the final path, then renamed. If
+    /// the process crashes (OOM-kill, power loss) between create and rename,
+    /// the tmp file is orphaned forever. On a server with frequent index
+    /// persistence this accumulates unboundedly (observed: 330 files / 96 GB
+    /// in production). This should be called once at startup, before any
+    /// concurrent writers are active.
+    ///
+    /// Only files matching the exact `<stem>.tmp.<uuid-v4>` pattern this module
+    /// generates are deleted; other files are never touched.
+    ///
+    /// Returns the number of orphaned files removed.
+    pub fn cleanup_orphaned_tmp(&self) -> usize {
+        let mut removed = 0usize;
+        let Ok(entries) = std::fs::read_dir(&self.base_path) else {
+            return 0;
+        };
+        let mut stack: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        while let Some(path) = stack.pop() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if let Ok(children) = std::fs::read_dir(&path) {
+                    stack.extend(children.flatten().map(|e| e.path()));
+                }
+            } else if meta.is_file() {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_orphaned_tmp_name(name) {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => removed += 1,
+                        Err(e) => tracing::warn!(
+                            path = %path.display(),
+                            error = %e,
+                            "Failed to remove orphaned tmp file"
+                        ),
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::info!(
+                count = removed,
+                "Removed orphaned tmp files from crashed atomic writes"
+            );
+        }
+        removed
+    }
+}
+
+/// Check whether a file name looks like an orphaned atomic-write tmp file.
+///
+/// Matches the exact pattern produced by `LocalStorage::write`/`write_sync`:
+/// `<stem>.tmp.<uuid-v4>` — e.g. `sharded_index.json.tmp.0d6e4da4-...`. A bare
+/// `.tmp` suffix without the uuid tail is deliberately not matched.
+fn is_orphaned_tmp_name(name: &str) -> bool {
+    let Some((_, uuid)) = name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    let groups: Vec<&str> = uuid.split('-').collect();
+    groups.len() == 5
+        && groups.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 12
+                && p.chars().all(|c| c.is_ascii_hexdigit())
+        })
 }
 
 #[async_trait]
@@ -659,5 +730,35 @@ mod tests {
 
         let read = storage.read(&path).await.unwrap();
         assert_eq!(read, Bytes::from("version 2"));
+    }
+
+    #[test]
+    fn test_cleanup_orphaned_tmp_removes_only_tmp_files() {
+        let temp = TempDir::new().unwrap();
+        let storage = LocalStorage::new(temp.path());
+
+        // Simulate a crashed atomic write: tmp file left next to final file
+        let dir = temp
+            .path()
+            .join("idx_clearnet/vector/default");
+        std::fs::create_dir_all(&dir).unwrap();
+        let orphan = dir.join("sharded_index.tmp.0d6e4da4-5780-4903-a312-9932c68d2024");
+        std::fs::write(&orphan, b"partial data").unwrap();
+        let live = dir.join("sharded_index.json");
+        std::fs::write(&live, b"{}\n").unwrap();
+        // An empty tmp file from a create that crashed immediately
+        let empty_orphan = dir.join("sharded_index.tmp.2ef4973f-b1e0-4e3-8319-0fb7a2d5cb93");
+        std::fs::write(&empty_orphan, b"").unwrap();
+        // A legitimate file that merely contains 'tmp' in its name must survive
+        let lookalike = dir.join("sharded_index.tmp");
+        std::fs::write(&lookalike, b"keep me").unwrap();
+
+        let removed = storage.cleanup_orphaned_tmp();
+
+        assert_eq!(removed, 2);
+        assert!(!orphan.exists());
+        assert!(!empty_orphan.exists());
+        assert!(live.exists());
+        assert!(lookalike.exists());
     }
 }
